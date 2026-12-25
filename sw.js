@@ -1,5 +1,5 @@
 /* guarda la app en el equipo para abrirla sin internet */
-const V='mc-5505260e4e',A=["./","index.html","app.js","lector.js","zxing.js","zxing.wasm","pdf.js","pdf.worker.js","figtree.woff2","manifest.webmanifest","icono-192.png","icono-512.png"];
+const V='mc-7cbca47735',A=["./","index.html","app.js","lector.js","zxing.js","zxing.wasm","pdf.js","pdf.worker.js","figtree.woff2","manifest.webmanifest","icono-192.png","icono-512.png"];
 self.addEventListener('install',e=>e.waitUntil(caches.open(V).then(c=>Promise.all(A.map(u=>fetch(u,{cache:'reload'}).then(r=>{if(!r.ok)throw new Error(u);return c.put(u,r)})))).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==V&&x!=='mc-ocr').map(x=>caches.delete(x)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.origin!==location.origin)return;e.respondWith(caches.match(e.request,{ignoreSearch:true}).then(r=>r||fetch(e.request).then(x=>{if(x.ok&&/ocr|letras/.test(u.pathname)){const y=x.clone();caches.open('mc-ocr').then(c=>c.put(e.request,y))}return x}).catch(()=>e.request.mode==='navigate'?caches.match('./'):Response.error())))});

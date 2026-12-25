@@ -135,7 +135,7 @@ async function lee({ im, modo, esq }) {
   for (const t of [2400, 1600, 1100, 3200]) { const k = t / M; if (Math.abs(k - 1) < .1 || k > 2.2) continue; const x = await Z.readBarcodes(rgba(escala(g, k)), OPC); if (x[0] && x[0].text) return { texto: x[0].text, via: 'escala' }; }
   if (modo === 'rapido') return { visto: false, nitidez: 1 };
   const k = Math.min(1, 1600 / M), q = k < 1 ? escala(g, k) : g, zonas = esq ? [esq.map(p => [p[0] * k, p[1] * k])] : ubica(q);
-  for (const z of zonas) for (const o of [...new Set([orienta(q, z), 0])]) { const x = await reconstruye(q, z.map((_, i) => z[(i + o) % 4]), t0 + (esq ? 45000 : 25000)); if (x) return { texto: x, via: 'reconstruido' }; }
+  for (const z of zonas) for (const o of [...new Set([orienta(q, z), 0])]) { const x = await reconstruye(q, z.map((_, i) => z[(i + o) % 4]), t0 + 60000); if (x) return { texto: x, via: 'reconstruido' }; }
   return { visto: zonas.length > 0, nitidez: nitidez(g), zona: zonas[0] ? zonas[0].map(p => [p[0] / k, p[1] / k]) : null };
 }
 self.onmessage = async e => { const { id } = e.data; try { self.postMessage({ id, r: await lee(e.data) }); } catch (x) { self.postMessage({ id, error: String(x && x.message || x) }); } };
