@@ -129,13 +129,15 @@ async function lee({ im, modo, esq }) {
   if (modo === 'barra') { const b = await Z.readBarcodes(im, { formats: ['EAN-13', 'EAN-8', 'UPC-A', 'UPC-E', 'DataMatrix', 'QRCode'], tryHarder: true, maxNumberOfSymbols: 1 }); return b[0] && b[0].text ? { texto: b[0].text, f: b[0].format } : {}; }
   const r = await Z.readBarcodes(im, { ...OPC, returnErrors: modo === 'vivo' });
   if (r[0] && r[0].isValid !== false && r[0].text) return { texto: r[0].text, via: 'normal' };
-  const visto = !!r[0];
+  const visto = !!r[0], pos = []; // si lo encuentra pero no lo descifra, dice dónde está
+  const anota = (b, k) => { const q = b && !b.text && b.position; if (q && q.topLeft) { const z = [q.topLeft, q.topRight, q.bottomRight, q.bottomLeft].map(p => [p.x / k, p.y / k]), L = [0, 1, 2, 3].map(i => Math.hypot(z[i][0] - z[(i + 1) % 4][0], z[i][1] - z[(i + 1) % 4][1])); if (Math.min(...L) > 80 && Math.max(...L) / Math.min(...L) < 1.6) pos.push(z); } }; 
   if (modo === 'vivo') { if (visto) return { visto, nitidez: nitidez(g) }; return { visto: false }; }
   const rgba = q => { const o = new ImageData(q.w, q.h); for (let i = 0; i < q.a.length; i++) { o.data[i * 4] = o.data[i * 4 + 1] = o.data[i * 4 + 2] = q.a[i]; o.data[i * 4 + 3] = 255; } return o; };
-  for (const t of [2400, 1600, 1100, 3200]) { const k = t / M; if (Math.abs(k - 1) < .1 || k > 2.2) continue; const x = await Z.readBarcodes(rgba(escala(g, k)), OPC); if (x[0] && x[0].text) return { texto: x[0].text, via: 'escala' }; }
+  for (const t of [2400, 1600, 1100, 3200]) { const k = t / M; if (Math.abs(k - 1) < .1 || k > 2.2) continue; const e = rgba(escala(g, k)), x = await Z.readBarcodes(e, OPC); if (x[0] && x[0].text) return { texto: x[0].text, via: 'escala' }; if (!esq && modo === 'foto' && pos.length < 2) anota((await Z.readBarcodes(e, { ...OPC, returnErrors: true }))[0], k); }
   if (modo === 'rapido') return { visto: false, nitidez: 1 };
   const k = Math.min(1, 1600 / M), q = k < 1 ? escala(g, k) : g, zonas = esq ? [esq.map(p => [p[0] * k, p[1] * k])] : ubica(q);
-  for (const z of zonas) for (const o of [...new Set([orienta(q, z), 0])]) { const x = await reconstruye(q, z.map((_, i) => z[(i + o) % 4]), t0 + 60000); if (x) return { texto: x, via: 'reconstruido' }; }
+  if (!esq) for (const z of pos.slice(0, 2)) { const x = await reconstruye(q, z.map(p => [p[0] * k, p[1] * k]), t0 + 60000); if (x) { return { texto: x, via: 'reconstruido' }; } }
+  for (const z of zonas) for (const o of [...new Set([orienta(q, z), 0])]) { const x = await reconstruye(q, z.map((_, i) => z[(i + o) % 4]), t0 + 60000); if (x) { return { texto: x, via: 'reconstruido' }; } }
   return { visto: zonas.length > 0, nitidez: nitidez(g), zona: zonas[0] ? zonas[0].map(p => [p[0] / k, p[1] / k]) : null };
 }
 self.onmessage = async e => { const { id } = e.data; try { self.postMessage({ id, r: await lee(e.data) }); } catch (x) { self.postMessage({ id, error: String(x && x.message || x) }); } };
