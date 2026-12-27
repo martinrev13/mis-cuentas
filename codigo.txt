@@ -1,5 +1,5 @@
 /** MIS CUENTAS — servidor (Google Apps Script). La hoja de cálculo es la base de datos. */
-const ZONA = 'America/Panama', VERSION = 5;
+const ZONA = 'America/Panama', VERSION = 6;
 const TABLAS = {
   Espacios: ['id','nombre','tipo','color','cliente','acordado','presupuesto','entrega','estado','orden','ocultas','hogar','hogarPct','hogarDesde'],
   Movimientos: ['id','fecha','tipo','monto','cuenta','destino','categoria','detalle','extra','fijoId','proyecto','cufe','espacio','ref','persona','autor'],
@@ -46,7 +46,7 @@ function doPost(e) {
     const a = q.a || [];
     // una persona invitada solo llega a su espacio, y solo a estas tres funciones
     const F = inv ? { leerTodo: function () { return leerInvitado_(inv); }, guardar: function (o) { return guardarInvitado_(inv, o); }, consultarFactura: consultarFactura }
-      : { leerTodo: leerTodo, guardar: guardar, consultarFactura: consultarFactura, activarAvisos: activarAvisos, probarAviso: probarAviso, verAccesos: verAccesos, darAcceso: darAcceso, quitarAcceso: quitarAcceso, copiaAhora: copiaAhora };
+      : { leerTodo: leerTodo, guardar: guardar, consultarFactura: consultarFactura, activarAvisos: activarAvisos, probarAviso: probarAviso, verAccesos: verAccesos, darAcceso: darAcceso, quitarAcceso: quitarAcceso, copiaAhora: copiaAhora, empezarDeCero: empezarDeCero };
     if (!Object.prototype.hasOwnProperty.call(F, q.f)) throw falla_('ERROR', 'Función desconocida.');
     r = { r: F[q.f].apply(null, a) };
   } catch (x) { r = { error: x.message || String(x), codigo: x.codigo || 'ERROR' }; }
@@ -190,7 +190,7 @@ function instalar() {
   ScriptApp.newTrigger('copiaMensual').timeBased().onMonthDay(1).atHour(3).inTimezone(ZONA).create();
   const props = PropertiesService.getScriptProperties();
   if (!props.getProperty('CLAVE')) props.setProperty('CLAVE', (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''));
-  if (!leer_('Tiendas').length) guardar([['carnes', 'Super Carnes', '32812-2-249262'], ['xtra', 'Super Xtra', ''], ['juan23', 'Cooperativa Juan XXIII', '']].map(function (x, i) { return { t: 'Tiendas', d: { id: x[0], nombre: x[1], claves: x[2], km: 0, orden: i + 1 } }; }));
+  tiendasBase_();
   let c = ss.getSheetByName('Conexion'); if (!c) c = ss.insertSheet('Conexion');
   c.getRange(1, 1, 3, 1).setValues([['Clave de la app (no la compartas)'], [props.getProperty('CLAVE')], ['Para cambiarla, ejecuta la función nuevaClave y conecta otra vez tus equipos.']]);
   UrlFetchApp.fetch('https://dgi-fep.mef.gob.pa/Consultas/FacturasPorCUFE', { muteHttpExceptions: true });
@@ -209,6 +209,27 @@ function copiaAhora() {
 }
 function copiaMensual() { copiaAhora(); }
 
+/** Borra lo anotado y deja la hoja como nueva. Primero hace una copia; si la copia falla, no borra nada. */
+function empezarDeCero(o) {
+  if (!o || o.confirma !== 'BORRAR') throw falla_('ERROR', 'Falta confirmar.');
+  const candado = LockService.getScriptLock(); candado.waitLock(20000);
+  try {
+    copiaAhora();
+    const mio = function (x) { return !x.espacio || x.espacio === 'casa'; };
+    const queda = { Ajustes: function (x) { return x.id === 'invitaciones' || (o.auto && mio(x) && x.id !== 'destinos'); } };
+    if (o.auto) { queda.Auto = function (x) { return mio(x) && !x.movId; }; queda.Piezas = mio; queda.Rutinas = mio; }
+    Object.keys(TABLAS).forEach(function (t) {
+      const h = hoja_(t), n = h.getLastRow(); if (n < 2) return;
+      if (!queda[t]) { h.getRange(2, 1, n - 1, h.getLastColumn()).clearContent(); return; }
+      const si = {}; leer_(t).filter(queda[t]).forEach(function (x) { si[String(x.id)] = 1; });
+      const ids = h.getRange(2, 1, n - 1, 1).getValues(); for (let i = ids.length - 1; i >= 0; i--) if (!si[String(ids[i][0])]) h.deleteRow(i + 2);
+    });
+    const p = PropertiesService.getScriptProperties(); p.setProperty('NUMERO', '0'); p.setProperty('LIMITES', '{}'); p.setProperty('ACCESOS', '[]');
+  } finally { SpreadsheetApp.flush(); candado.releaseLock(); }
+  tiendasBase_();
+  return true;
+}
+
 /** Cierre del mes anterior, un renglón por espacio. */
 function cierre_(mes) {
   const E = leer_('Espacios').filter(function (e) { return e.estado !== 'terminado'; }), M = leer_('Movimientos').filter(function (m) { return m.fecha.slice(0, 7) === mes; }), C = leer_('Categorias');
@@ -218,6 +239,10 @@ function cierre_(mes) {
     const top = Object.keys(p).sort(function (a, b) { return p[b] - p[a]; }).slice(0, 3).map(function (k) { const c = C.filter(function (x) { return delEsp_(x) === e.id && String(x.id).split('|').pop() === k; })[0]; return (c ? c.nombre : k) + ' ' + Math.round(p[k] / sa * 100) + '%'; });
     return e.nombre + ': entró $' + en.toFixed(2) + ', salió $' + sa.toFixed(2) + (top.length ? ' (' + top.join(', ') + ')' : '');
   }).filter(String);
+}
+
+function tiendasBase_() {
+  if (!leer_('Tiendas').length) guardar([['carnes', 'Super Carnes', '32812-2-249262'], ['xtra', 'Super Xtra', ''], ['juan23', 'Cooperativa Juan XXIII', '']].map(function (x, i) { return { t: 'Tiendas', d: { id: x[0], nombre: x[1], claves: x[2], km: 0, orden: i + 1 } }; }));
 }
 
 function libro_() {
