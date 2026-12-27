@@ -1,0 +1,487 @@
+/** MIS CUENTAS — servidor (Google Apps Script). La hoja de cálculo es la base de datos. */
+const ZONA = 'America/Panama', VERSION = 5;
+const TABLAS = {
+  Espacios: ['id','nombre','tipo','color','cliente','acordado','presupuesto','entrega','estado','orden','ocultas','hogar','hogarPct','hogarDesde'],
+  Movimientos: ['id','fecha','tipo','monto','cuenta','destino','categoria','detalle','extra','fijoId','proyecto','cufe','espacio','ref','persona','autor'],
+  Personas: ['id','nombre','rol','inicial','orden','espacio','aporte'],
+  Cuentas: ['id','nombre','tipo','saldoInicial','orden','espacio','corte','pago'],
+  Categorias: ['id','nombre','icono','color','pct','pctExtra','orden','espacio','limite'],
+  Fijos: ['id','nombre','monto','dia','categoria','activo','espacio'],
+  Productos: ['id','movId','fecha','codigo','nombre','grupo','cantidad','total','tienda','cufe','num','falla','espacio'],
+  Inventario: ['id','nombre','grupo','stock','unidad','usoDia','actualizado','precio','caducidades','espacio'],
+  Auto: ['id','fecha','pieza','detalle','cantidad','km','costo','lleno','dot','movId','precio','estacion','ubicacion','llenado','horas','espacio'],
+  Piezas: ['id','meses','km','espacio'],
+  Rutinas: ['id','nombre','km','veces','espacio'],
+  Facturas: ['id','fecha','hora','tienda','ruc','direccion','numero','total','itbms','pago','productos','registrada','enlace','lote','espacio'],
+  Corregir: ['id','tipo','ref','titulo','motivo','estado','cufe','enlace','creado','datos','espacio'],
+  Deudas: ['id','nombre','tipo','monto','tasa','cuota','dia','estado','espacio'],
+  Metas: ['id','nombre','objetivo','fecha','cuenta','inicial','estado','espacio'],
+  Equipos: ['id','nombre','fecha','costo','garantia','tienda','notas','cufe','espacio'],
+  Documentos: ['id','nombre','vence','costo','meses','espacio','modo','comparte'],
+  Precios: ['id','codigo','nombre','grupo','tienda','precio','fecha','espacio'],
+  Tiendas: ['id','nombre','claves','km','orden','espacio'],
+  Iguales: ['id','base','espacio'],
+  Grandes: ['id','nombre','monto','fecha','meses','categoria','estado','espacio','modo'],
+  Mantenimiento: ['id','nombre','meses','ultima','costo','espacio','modo','comparte'],
+  Recibos: ['id','servicio','fecha','consumo','unidad','monto','espacio'],
+  Perdidas: ['id','fecha','codigo','nombre','grupo','cantidad','unidad','valor','motivo','espacio'],
+  Lista: ['id','nombre','cantidad','codigo','estado','fecha','espacio'],
+  Compartidos: ['id','fecha','detalle','total','pago','partes','tipo','espacio'],
+  Tipos: ['id','nombre','categoria','claves','orden','espacio'],
+  Vistas: ['id','tipo','nombre','dueno','datos','actualizado','espacio'],
+  Ajustes: ['id','valor','espacio']
+};
+const NUMEROS = ['monto','saldoInicial','orden','pct','pctExtra','dia','cantidad','total','stock','usoDia','precio','km','costo','meses','veces','presupuesto','acordado','horas','tasa','cuota','objetivo','inicial','limite','consumo','aporte','corte','pago','hogarPct'];
+const FECHAS = ['fecha','actualizado','entrega','vence','garantia','ultima','hogarDesde'];
+
+function doGet() { return ContentService.createTextOutput('Mis cuentas está activa. Pega este enlace en la app.'); }
+
+/** Puerta de entrada de la app. Sin la clave no responde ningún dato. */
+function doPost(e) {
+  let r;
+  try {
+    const q = JSON.parse(e.postData.contents), clave = PropertiesService.getScriptProperties().getProperty('CLAVE');
+    const dueno = !!clave && q.k === clave, inv = dueno ? null : accesos_().filter(function (x) { return x.clave && x.clave === q.k; })[0];
+    if (!dueno && !inv) throw falla_('CLAVE', 'La clave no es correcta o ya no tienes acceso.');
+    const a = q.a || [];
+    // una persona invitada solo llega a su espacio, y solo a estas tres funciones
+    const F = inv ? { leerTodo: function () { return leerInvitado_(inv); }, guardar: function (o) { return guardarInvitado_(inv, o); }, consultarFactura: consultarFactura }
+      : { leerTodo: leerTodo, guardar: guardar, consultarFactura: consultarFactura, activarAvisos: activarAvisos, probarAviso: probarAviso, verAccesos: verAccesos, darAcceso: darAcceso, quitarAcceso: quitarAcceso, copiaAhora: copiaAhora };
+    if (!Object.prototype.hasOwnProperty.call(F, q.f)) throw falla_('ERROR', 'Función desconocida.');
+    r = { r: F[q.f].apply(null, a) };
+  } catch (x) { r = { error: x.message || String(x), codigo: x.codigo || 'ERROR' }; }
+  return ContentService.createTextOutput(JSON.stringify(r)).setMimeType(ContentService.MimeType.JSON);
+}
+/* ── personas invitadas: cada una con su propia clave, un solo espacio y, si quieres, solo el súper ── */
+const DEL_SUPER = ['Facturas', 'Productos', 'Inventario', 'Precios', 'Iguales', 'Lista', 'Perdidas', 'Corregir', 'Movimientos'];
+function accesos_() { try { return JSON.parse(PropertiesService.getScriptProperties().getProperty('ACCESOS') || '[]'); } catch (e) { return []; } }
+function guardaAccesos_(l) { PropertiesService.getScriptProperties().setProperty('ACCESOS', JSON.stringify(l)); }
+function verAccesos() { return accesos_().map(function (x) { return { id: x.id, nombre: x.nombre, esp: x.esp, solo: x.solo, editar: x.editar, creado: x.creado, persona: x.persona || '' }; }); }
+function darAcceso(o) {
+  const l = accesos_(); if (l.length >= 20) throw falla_('ERROR', 'Ya hay 20 personas con acceso. Quita alguna primero.');
+  if (!leer_('Espacios').some(function (e) { return e.id === o.esp; })) throw falla_('ERROR', 'Ese espacio no existe.');
+  const solo = o.solo === 'hogar' ? 'hogar' : o.solo ? 'super' : '';
+  const per = o.persona ? leer_('Personas').filter(function (p) { return delEsp_(p) === String(o.esp) && String(p.id).split('|').pop() === String(o.persona) && p.rol !== 'yo'; })[0] : null;
+  if (o.persona && !per) throw falla_('ERROR', 'Esa persona no está en el espacio.');
+  if (solo === 'hogar' && !per) throw falla_('ERROR', 'Falta decir quién es en la familia.');
+  const x = { id: Utilities.getUuid().slice(0, 8), clave: 'i' + (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''), nombre: String(o.nombre || 'Invitado').slice(0, 30), esp: String(o.esp), solo: solo, persona: per ? String(o.persona) : '', editar: !!o.editar, creado: Utilities.formatDate(new Date(), ZONA, 'yyyy-MM-dd') };
+  l.push(x); guardaAccesos_(l); return x;
+}
+function quitarAcceso(id) { guardaAccesos_(accesos_().filter(function (x) { return x.id !== id; })); return verAccesos(); }
+
+const delEsp_ = function (x) { return x.espacio || 'casa'; };
+const esSuper_ = function (m) { return !!m.cufe || String(m.categoria).split('|').pop() === 'super'; };
+/* saldo de una persona con la tarjeta: negativo si debe */
+function saldoPersona_(esp, persona) {
+  const mio = function (x) { return delEsp_(x) === esp; }, corto = function (x) { return String(x).split('|').pop(); };
+  const tar = {}, de = {}; let total = 0; leer_('Cuentas').filter(mio).forEach(function (c) { const k = corto(c.id); if (c.tipo === 'tarjeta') tar[k] = 1; if (c.tipo === 'tarjeta' || c.tipo === 'efectivo') { de[k] = 1; total += c.saldoInicial; } });
+  const P = {}, casa = []; leer_('Personas').filter(mio).forEach(function (p) { if (p.rol === 'casa') casa.push(corto(p.id)); else P[corto(p.id)] = p.inicial; });
+  leer_('Movimientos').filter(mio).forEach(function (m) {
+    if (m.tipo === 'traslado') { total += (de[m.destino] ? m.monto : 0) - (de[m.cuenta] ? m.monto : 0); return; }
+    const s = ['gasto', 'aparte', 'retiro'].indexOf(m.tipo) >= 0 ? -m.monto : m.tipo === 'ingreso' || m.tipo === 'abono' ? m.monto : 0;
+    if (de[m.cuenta]) total += s;
+    if (m.persona in P && (m.tipo === 'abono' || m.tipo === 'retiro' || (m.tipo === 'aparte' && tar[m.cuenta]))) P[m.persona] += s;
+  });
+  const r = casa.indexOf(persona) >= 0 ? total - Object.keys(P).reduce(function (t, k) { return t + P[k]; }, 0) : P[persona] || 0;
+  return Math.round(r * 100) / 100;
+}
+/* qué movimientos del espacio puede ver cada invitado */
+function veMov_(inv, m, soyCasa) {
+  if (!inv.solo) return true;
+  const hogar = inv.solo === 'hogar';
+  if (m.autor && m.autor === inv.id + ':' + inv.nombre) return true;
+  if (m.tipo === 'gasto') return hogar || esSuper_(m);
+  if (m.tipo === 'ingreso') return hogar; // los aportes a la casa los ven todos
+  if (m.tipo === 'aparte' && m.extra === true && hogar) return true; // gasto del hogar a cargo de alguien
+  return ['aparte', 'abono', 'avisopago', 'retiro'].indexOf(m.tipo) >= 0 && !!inv.persona && (m.persona === inv.persona || (m.tipo === 'avisopago' && m.destino === inv.persona));
+}
+function leerInvitado_(inv) {
+  const r = { _v: VERSION, _acceso: { nombre: inv.nombre, esp: inv.esp, solo: inv.solo, editar: inv.editar, persona: inv.persona || '', creado: inv.creado } };
+  if (inv.persona) r._acceso.saldo = saldoPersona_(inv.esp, inv.persona);
+  const corto = function (x) { return String(x).split('|').pop(); }, hogar = inv.solo === 'hogar', PE = leer_('Personas').filter(function (p) { return delEsp_(p) === inv.esp; }), soyCasa = PE.some(function (p) { return p.rol === 'casa' && corto(p.id) === inv.persona; });
+  if (hogar) PE.forEach(function (p) { if (p.rol === 'casa') r._acceso.casa = saldoPersona_(inv.esp, corto(p.id)); });
+  Object.keys(TABLAS).forEach(function (t) {
+    if (t === 'Espacios') { r[t] = leer_(t).filter(function (e) { return e.id === inv.esp; }); if (inv.solo) r[t].forEach(function (e) { if (!hogar) e.presupuesto = 0; e.acordado = 0; e.cliente = ''; }); r[t].forEach(function (e) { e.hogar = ''; e.hogarPct = 0; }); return; }
+    if (t === 'Tiendas') { r[t] = leer_(t).filter(function (x) { return delEsp_(x) === 'casa'; }); return; }
+    let l = t === 'Personas' ? PE : leer_(t).filter(function (x) { return delEsp_(x) === inv.esp; });
+    if (inv.solo) {
+      if (t === 'Movimientos') l = l.filter(function (m) { return veMov_(inv, m, soyCasa); });
+      else if (t === 'Cuentas') l = l.map(function (c) { return { id: c.id, nombre: c.nombre, tipo: c.tipo, saldoInicial: 0, orden: c.orden, espacio: c.espacio, corte: c.corte, pago: c.pago }; });
+      else if (t === 'Personas') l = l.filter(function (p) { return hogar || p.rol === 'casa' || corto(p.id) === inv.persona; }).map(function (p) { if (corto(p.id) !== inv.persona) p.inicial = 0; return p; });
+      else if (t === 'Categorias') { if (!hogar) l = l.map(function (c) { c.pct = 0; c.pctExtra = 0; c.limite = 0; return c; }); }
+      else if (t === 'Ajustes') l = l.filter(function (x) { return ['canastaNo', 'corte', 'kml', 'litro'].concat(hogar ? ['planSuper', 'conceptos'] : []).indexOf(corto(x.id)) >= 0; });
+      else if (hogar && (t === 'Fijos' || t === 'Recibos' || t === 'Vistas')) { /* se ven, no se cambian */ }
+      else if (t === 'Tipos') { /* para clasificar igual que en la casa */ }
+      else if (DEL_SUPER.indexOf(t) < 0) l = [];
+      if (t === 'Corregir') l = l.filter(function (c) { return c.tipo !== 'auto' && c.tipo !== 'rechazado'; });
+    }
+    if (t === 'Ajustes') l = l.filter(function (x) { return corto(x.id) !== 'invitaciones'; });
+    r[t] = l;
+  });
+  return r;
+}
+function guardarInvitado_(inv, ops) {
+  const no = function (m) { throw falla_('PERMISO', m || 'No tienes permiso para cambiar eso.'); };
+  if (!inv.editar) no('Tu acceso es solo para ver.');
+  if (!Array.isArray(ops) || ops.length > 2000) no();
+  const pre = inv.esp === 'casa' ? '' : inv.esp + '|', cache = {}, ya = function (t) { if (!cache[t]) { cache[t] = {}; leer_(t).forEach(function (x) { cache[t][x.id] = x; }); } return cache[t]; };
+  const firma = inv.id + ':' + inv.nombre, borra = {}, nuevos = {};
+  ops.forEach(function (o) {
+    if (!o || !TABLAS[o.t] || !Object.prototype.hasOwnProperty.call(TABLAS, o.t) || o.t === 'Espacios') no();
+    const id = String(o.borrar || (o.d && o.d.id) || ''), v = ya(o.t)[id]; if (!id) no();
+    if (o.t === 'Tiendas') { if (o.borrar || delEsp_(o.d) !== 'casa' || (v && delEsp_(v) !== 'casa')) no(); return; }
+    if (o.t === 'Vistas') { // cada quien publica solo lo suyo
+      if (inv.solo === 'super' || !inv.persona || id.indexOf(pre + inv.persona + ':') !== 0 || (v && (delEsp_(v) !== inv.esp || v.dueno !== inv.persona)) || (o.d && (delEsp_(o.d) !== inv.esp || o.d.dueno !== inv.persona))) no(); return;
+    }
+    if (inv.solo && DEL_SUPER.indexOf(o.t) < 0) no();
+    if (o.t !== 'Facturas' && (pre ? id.indexOf(pre) !== 0 : id.indexOf('|') >= 0)) no();
+    if (v && delEsp_(v) !== inv.esp) { if (o.t === 'Facturas' && o.nuevo) throw falla_('DUP', 'Esa factura ya está registrada en otro espacio.'); no(); }
+    if (o.d && delEsp_(o.d) !== inv.esp) no();
+    if (o.t !== 'Movimientos') return;
+    if (o.d) o.d.autor = v ? v.autor : firma;
+    if (!inv.solo) return;
+    const mio = v && v.autor === firma, m = o.d;
+    // cambia lo que anotó, o las compras de súper de la casa; nunca lo que le cobraron
+    const paraMi = v && v.tipo === 'avisopago' && !!inv.persona && v.destino === inv.persona && !!o.borrar;
+    if (v && !mio && !paraMi && !(v.tipo === 'gasto' && esSuper_(v))) no();
+    if (o.borrar) { borra[id] = 1; return; }
+    if (v && /^(dv|rt):/.test(v.ref)) no('Borra esa compra y anótala otra vez.');
+    if (!(m.monto > 0) || ['gasto', 'aparte', 'abono', 'avisopago', 'retiro', 'ingreso'].indexOf(m.tipo) < 0 || (inv.solo === 'super' && m.tipo !== 'abono' && !esSuper_(m) && m.tipo !== 'avisopago')) no();
+    const rt = /^rt:/.test(m.ref || '');
+    if (m.tipo === 'retiro' && (!rt || m.persona !== inv.persona)) no();
+    if (m.tipo === 'ingreso' && !rt) no('El aporte lo confirma quien lleva la tarjeta.');
+    if (m.tipo === 'avisopago' && m.persona !== inv.persona) no();
+    if (m.tipo === 'abono' && !rt && (m.persona !== inv.persona || !/^dv:/.test(m.ref || ''))) no('El pago lo confirma quien lleva la tarjeta.');
+    if (rt && ['retiro', 'abono', 'ingreso'].indexOf(m.tipo) < 0) no();
+    if (['aparte', 'abono', 'ingreso'].indexOf(m.tipo) >= 0 && !ya('Personas')[pre + m.persona]) no();
+    if (/^(dv|rt):/.test(m.ref || '')) (nuevos[m.ref] = nuevos[m.ref] || []).push(m);
+  });
+  // si puso su dinero, lo que se le reconoce es exactamente lo que costó la compra
+  const M = ya('Movimientos');
+  Object.keys(nuevos).forEach(function (k) {
+    const l = nuevos[k], s = function (f) { return Math.round(l.filter(f).reduce(function (t, m) { return t + Number(m.monto); }, 0) * 100); }, ab = l.filter(function (m) { return m.tipo === 'abono'; });
+    if (/^rt:/.test(k)) { // quien recibió el dinero lo reconoce: baja lo suyo y paga la deuda del otro por lo mismo
+      const re = l.filter(function (m) { return m.tipo === 'retiro'; });
+      if (l.length !== 2 || re.length !== 1 || Math.round(l[0].monto * 100) !== Math.round(l[1].monto * 100) || l[0].cuenta !== l[1].cuenta || l.some(function (m) { return m.tipo !== 'retiro' && m.persona === inv.persona; }) || Object.keys(M).some(function (i) { return M[i].ref === k && delEsp_(M[i]) === inv.esp; })) no();
+      return;
+    }
+    if (ab.length !== 1 || s(function (m) { return m.tipo === 'abono'; }) !== s(function (m) { return m.tipo !== 'abono'; })) no();
+    if (new Set(l.map(function (m) { return m.cuenta; })).size !== 1 || Object.keys(M).some(function (i) { return M[i].ref === k && delEsp_(M[i]) === inv.esp; })) no();
+  });
+  Object.keys(borra).forEach(function (i) { const v = M[i]; if (v && /^(dv|rt):/.test(v.ref)) Object.keys(M).forEach(function (j) { if (M[j].ref === v.ref && !borra[j]) no(); }); });
+  return guardar(ops);
+}
+function falla_(codigo, texto) { const e = new Error(texto); e.codigo = codigo; return e; }
+
+/** Ejecuta esta función desde el editor al instalar y cada vez que actualices el código: crea lo que falte sin borrar datos y pide los permisos. */
+function instalar() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) throw new Error('Abre el editor desde tu hoja: Extensiones > Apps Script.');
+  PropertiesService.getScriptProperties().setProperty('HOJA', ss.getId());
+  ss.setSpreadsheetTimeZone(ZONA);
+  Object.keys(TABLAS).forEach(function (t) {
+    const h = hoja_(t), n = h.getLastColumn(), cab = h.getRange(1, 1, 1, n).getValues()[0];
+    const faltan = TABLAS[t].filter(function (c) { return cab.indexOf(c) < 0; });
+    if (faltan.length) h.getRange(1, n + 1, 1, faltan.length).setValues([faltan]).setFontWeight('bold').setBackground('#14213d').setFontColor('#ffffff');
+  });
+  CalendarApp.getDefaultCalendar().getName();
+  // copia de seguridad: el día 1 de cada mes
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'copiaMensual') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('copiaMensual').timeBased().onMonthDay(1).atHour(3).inTimezone(ZONA).create();
+  const props = PropertiesService.getScriptProperties();
+  if (!props.getProperty('CLAVE')) props.setProperty('CLAVE', (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''));
+  if (!leer_('Tiendas').length) guardar([['carnes', 'Super Carnes', '32812-2-249262'], ['xtra', 'Super Xtra', ''], ['juan23', 'Cooperativa Juan XXIII', '']].map(function (x, i) { return { t: 'Tiendas', d: { id: x[0], nombre: x[1], claves: x[2], km: 0, orden: i + 1 } }; }));
+  let c = ss.getSheetByName('Conexion'); if (!c) c = ss.insertSheet('Conexion');
+  c.getRange(1, 1, 3, 1).setValues([['Clave de la app (no la compartas)'], [props.getProperty('CLAVE')], ['Para cambiarla, ejecuta la función nuevaClave y conecta otra vez tus equipos.']]);
+  UrlFetchApp.fetch('https://dgi-fep.mef.gob.pa/Consultas/FacturasPorCUFE', { muteHttpExceptions: true });
+}
+
+/** Si pierdes un equipo, ejecuta esta función: la clave anterior deja de servir. */
+function nuevaClave() { PropertiesService.getScriptProperties().deleteProperty('CLAVE'); instalar(); }
+
+/** Copia toda la hoja en tu Google Drive. La clave de conexión no va en la copia. */
+function copiaAhora() {
+  const hoy = Utilities.formatDate(new Date(), ZONA, 'yyyy-MM-dd'), c = libro_().copy('Mis cuentas, copia del ' + hoy);
+  const h = c.getSheetByName('Conexion'); if (h) c.deleteSheet(h);
+  const a = c.getSheetByName('Ajustes'); if (a) { const v = a.getDataRange().getValues(); for (let i = v.length - 1; i > 0; i--) if (String(v[i][0]).split('|').pop() === 'invitaciones') a.deleteRow(i + 1); }
+  PropertiesService.getScriptProperties().setProperty('COPIA', hoy);
+  return hoy;
+}
+function copiaMensual() { copiaAhora(); }
+
+/** Cierre del mes anterior, un renglón por espacio. */
+function cierre_(mes) {
+  const E = leer_('Espacios').filter(function (e) { return e.estado !== 'terminado'; }), M = leer_('Movimientos').filter(function (m) { return m.fecha.slice(0, 7) === mes; }), C = leer_('Categorias');
+  return E.map(function (e) {
+    const fam = e.tipo === 'familia', l = M.filter(function (m) { return delEsp_(m) === e.id; }), g = l.filter(function (m) { return m.tipo === 'gasto' || (fam && m.tipo === 'aparte' && m.extra === true); }), s = function (x) { return x.reduce(function (t, m) { return t + m.monto; }, 0); }, en = s(l.filter(function (m) { return m.tipo === 'ingreso'; })), sa = s(g);
+    if (!en && !sa) return ''; const p = {}; g.forEach(function (m) { const k = String(m.categoria).split('|').pop(); p[k] = (p[k] || 0) + m.monto; });
+    const top = Object.keys(p).sort(function (a, b) { return p[b] - p[a]; }).slice(0, 3).map(function (k) { const c = C.filter(function (x) { return delEsp_(x) === e.id && String(x.id).split('|').pop() === k; })[0]; return (c ? c.nombre : k) + ' ' + Math.round(p[k] / sa * 100) + '%'; });
+    return e.nombre + ': entró $' + en.toFixed(2) + ', salió $' + sa.toFixed(2) + (top.length ? ' (' + top.join(', ') + ')' : '');
+  }).filter(String);
+}
+
+function libro_() {
+  const id = PropertiesService.getScriptProperties().getProperty('HOJA');
+  const ss = id ? SpreadsheetApp.openById(id) : SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) throw new Error('Falta ejecutar "instalar" en el editor.');
+  return ss;
+}
+
+function hoja_(nombre) {
+  const ss = libro_(), cols = TABLAS[nombre];
+  let h = ss.getSheetByName(nombre);
+  if (!h) {
+    h = ss.insertSheet(nombre);
+    h.getRange(1, 1, 1, cols.length).setValues([cols]).setFontWeight('bold').setBackground('#14213d').setFontColor('#ffffff');
+    h.setFrozenRows(1);
+  }
+  return h;
+}
+
+function leerTodo() {
+  const r = { _v: VERSION, _copia: PropertiesService.getScriptProperties().getProperty('COPIA') || '' };
+  Object.keys(TABLAS).forEach(function (t) { r[t] = leer_(t); });
+  return r;
+}
+
+function leer_(t) {
+  const v = hoja_(t).getDataRange().getValues(), cab = v.shift();
+  return v.filter(function (f) { return f[0] !== ''; }).map(function (f) {
+    const o = {};
+    cab.forEach(function (c, i) {
+      let x = f[i];
+      if (x instanceof Date) x = Utilities.formatDate(x, ZONA, 'yyyy-MM-dd');
+      else if (NUMEROS.indexOf(c) >= 0) x = x === '' ? 0 : Number(x) || 0;
+      else if (typeof x !== 'boolean') x = String(x);
+      if (t === 'Perdidas' && c === 'valor') x = Number(x) || 0;
+      if (c) o[c] = x;
+    });
+    return o;
+  });
+}
+
+function celda_(c, x) {
+  if (x === undefined || x === null || x === '') return '';
+  if (typeof x === 'boolean') return x;
+  if (NUMEROS.indexOf(c) >= 0) return Number(x) || 0;
+  if (FECHAS.indexOf(c) >= 0 && /^\d{4}-\d\d-\d\d$/.test(x)) {
+    return Utilities.parseDate(x + ' 12:00', ZONA, 'yyyy-MM-dd HH:mm');
+  }
+  return "'" + String(x); // el apóstrofo conserva ceros iniciales y evita fórmulas
+}
+
+/** ops: [{t:tabla, d:{id,...}}] guarda o reemplaza; [{t:tabla, borrar:id}] elimina. */
+function guardar(ops) {
+  const candado = LockService.getScriptLock();
+  candado.waitLock(20000);
+  try {
+    const porTabla = {};
+    ops.forEach(function (o) {
+      if (!TABLAS[o.t]) throw new Error('Tabla desconocida: ' + o.t);
+      (porTabla[o.t] = porTabla[o.t] || []).push(o);
+    });
+    // una misma factura no se puede registrar dos veces; un reintento del mismo guardado sí pasa
+    const nf = (porTabla.Facturas || []).filter(function (o) { return o.d && o.nuevo; });
+    if (nf.length) { const ya = leer_('Facturas'); nf.forEach(function (o) { const f = ya.filter(function (x) { return x.id === o.d.id; })[0]; if (f && f.lote !== o.d.lote) throw falla_('DUP', 'Esa factura ya se registró el ' + f.registrada + '.'); }); }
+    const nums = numera_(porTabla.Productos || []);
+    Object.keys(porTabla).forEach(function (t) {
+      const h = hoja_(t), n = h.getLastRow();
+      const cab = h.getRange(1, 1, 1, h.getLastColumn()).getValues()[0];
+      const ids = n > 1 ? h.getRange(2, 1, n - 1, 1).getValues().map(function (f) { return String(f[0]); }) : [];
+      const nuevas = [], borrar = [];
+      porTabla[t].forEach(function (o) {
+        const id = String(o.borrar || o.d.id), i = ids.indexOf(id);
+        if (o.borrar) { if (i >= 0) borrar.push(i + 2); return; }
+        const fila = cab.map(function (c) { return celda_(c, o.d[c]); });
+        if (i >= 0) h.getRange(i + 2, 1, 1, cab.length).setValues([fila]); else nuevas.push(fila);
+      });
+      const faltan = n + nuevas.length - h.getMaxRows();
+      if (faltan > 0) h.insertRowsAfter(h.getMaxRows(), faltan + 200);
+      if (nuevas.length) h.getRange(n + 1, 1, nuevas.length, cab.length).setValues(nuevas);
+      borrar.sort(function (a, b) { return b - a; }).forEach(function (f) { h.deleteRow(f); });
+      FECHAS.forEach(function (c) { const k = cab.indexOf(c); if (k >= 0 && h.getLastRow() > 1) h.getRange(2, k + 1, h.getLastRow() - 1, 1).setNumberFormat('yyyy-mm-dd'); });
+    });
+    return { nums: nums };
+  } finally { SpreadsheetApp.flush(); candado.releaseLock(); }
+}
+
+/** Número de producto: 0001 a 1000, luego A001 a A999, B001… Nunca se repite. */
+function etiqueta_(n) {
+  if (n <= 1000) return ('000' + n).slice(-4);
+  let k = Math.floor((n - 1001) / 999), l = '';
+  do { l = String.fromCharCode(65 + k % 26) + l; k = Math.floor(k / 26) - 1; } while (k >= 0);
+  return l + ('00' + ((n - 1001) % 999 + 1)).slice(-3);
+}
+function numera_(ops) {
+  const r = {}, sin = ops.filter(function (o) { return o.d && !o.d.num; });
+  if (!sin.length) return r;
+  const ya = {}; leer_('Productos').forEach(function (p) { ya[p.id] = p.num; });
+  const props = PropertiesService.getScriptProperties(); let n = Number(props.getProperty('NUMERO')) || 0;
+  sin.forEach(function (o) { o.d.num = ya[o.d.id] || etiqueta_(++n); r[o.d.id] = o.d.num; });
+  props.setProperty('NUMERO', String(n));
+  return r;
+}
+
+/** Consulta en la DGI el enlace que trae el QR. */
+function consultarFactura(url) {
+  url = String(url).trim().replace(/\+/g, '%2B');
+  if (!/^https:\/\/dgi-fep\.mef\.gob\.pa\/Consultas\/FacturasPorQR\?/i.test(url)) throw falla_('NOENC', 'Ese enlace no es de una factura electrónica de la DGI.');
+  let r;
+  try { r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: false }); }
+  catch (e) { throw falla_('DGI', 'La DGI no respondió. (' + e.message + ')'); }
+  if (r.getResponseCode() !== 200) throw falla_('DGI', 'La DGI respondió con el código ' + r.getResponseCode() + '.');
+  return leerFactura_(r.getContentText('UTF-8'));
+}
+
+function texto_(s) {
+  const e = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', aacute: 'á', eacute: 'é', iacute: 'í', oacute: 'ó', uacute: 'ú', ntilde: 'ñ', Aacute: 'Á', Eacute: 'É', Iacute: 'Í', Oacute: 'Ó', Uacute: 'Ú', Ntilde: 'Ñ' };
+  return String(s || '').replace(/<[^>]*>/g, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, function (_, h) { return String.fromCharCode(parseInt(h, 16)); })
+    .replace(/&#(\d+);/g, function (_, n) { return String.fromCharCode(n); })
+    .replace(/&(\w+);/g, function (m, k) { return e[k] || m; }).replace(/\s+/g, ' ').trim();
+}
+
+function leerFactura_(html) {
+  const num = function (s) { return parseFloat(texto_(s).replace(/,/g, '')) || 0; };
+  const dato = function (zona, k) { const m = new RegExp('<dt[^>]*>\\s*' + k + '[^<]*</dt>\\s*<dd[^>]*>([\\s\\S]*?)</dd>', 'i').exec(zona); return m ? texto_(m[1]) : ''; };
+  const pie = function (k) { const m = new RegExp(k + ':\\s*<div[^>]*>([\\s\\S]*?)</div>', 'i').exec(html); return m ? num(m[1]) : 0; };
+  const items = [];
+  (html.match(/<tr[\s\S]*?<\/tr>/gi) || []).forEach(function (f) {
+    const c = {}, re = /<td[^>]*data-title="([^"]+)"[^>]*>([\s\S]*?)<\/td>/gi;
+    let m; while ((m = re.exec(f))) c[texto_(m[1])] = m[2];
+    if (c['Descripción'] !== undefined) items.push({ codigo: texto_(c['Código']), nombre: texto_(c['Descripción']), cantidad: num(c['Cantidad']), total: num(c['Total']), itbms: num(c['Impuesto']) });
+  });
+  const emisor = (html.split(/EMISOR\s*</)[1] || '').split(/RECEPTOR\s*</)[0];
+  const f = /(\d\d)\/(\d\d)\/(\d{4}) (\d\d:\d\d)/.exec(texto_(html.slice(0, html.search(/EMISOR\s*</))).replace(/FECHA AUTORIZACI.*/, ''));
+  const pago = /Forma de Pago[\s\S]*?<td[^>]*>\s*([^:<]+):/i.exec(html);
+  const cufe = dato(html, 'C[ÓO]DIGO [ÚU]NICO'), tienda = dato(emisor, 'NOMBRE');
+  if (!cufe && !tienda && !items.length) throw falla_('NOENC', 'La DGI no encontró esa factura.');
+  const no = /No\.\s*(\d+)/.exec(html);
+  return {
+    parcial: !items.length, hora: f ? f[4] : '', ruc: dato(emisor, 'RUC'), numero: no ? no[1] : '',
+    cufe: dato(html, 'C[ÓO]DIGO [ÚU]NICO'), fecha: f ? f[3] + '-' + f[2] + '-' + f[1] : '',
+    tienda: dato(emisor, 'NOMBRE'),
+    direccion: dato(emisor, 'DIRECCI'), total: pie('Valor Total') || pie('TOTAL PAGADO'), itbms: pie('ITBMS Total'),
+    pago: pago ? texto_(pago[1]) : '', items: items
+  };
+}
+
+/** o: {cal, correo, hora}. La notificación llega como recordatorio de Google Calendar a todos tus equipos. */
+function activarAvisos(o) {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'avisoDiario') ScriptApp.deleteTrigger(t); });
+  PropertiesService.getScriptProperties().setProperty('AVISOS', JSON.stringify(o));
+  if (o.cal || o.correo) ScriptApp.newTrigger('avisoDiario').timeBased().everyDays(1).atHour((Number(o.hora) + 23) % 24).inTimezone(ZONA).create();
+  return true;
+}
+
+function probarAviso() { return notificar_('Prueba de Mis cuentas', 'Si ves esto en tu celular, los avisos funcionan.', { cal: true }, null); }
+
+function notificar_(titulo, texto, o, hora) {
+  if (o.cal) {
+    const props = PropertiesService.getScriptProperties(), cal = CalendarApp.getDefaultCalendar();
+    try { const viejo = props.getProperty('EVENTO'); if (viejo) { const e = cal.getEventById(viejo); if (e) e.deleteEvent(); } } catch (e) {}
+    let ini = new Date(Date.now() + 8 * 60000); // el recordatorio suena 5 minutos antes
+    if (hora !== null) { const h = Utilities.parseDate(Utilities.formatDate(new Date(), ZONA, 'yyyy-MM-dd') + ' ' + ('0' + hora).slice(-2) + ':10', ZONA, 'yyyy-MM-dd HH:mm'); if (h > ini) ini = h; }
+    const ev = cal.createEvent(titulo, ini, new Date(ini.getTime() + 10 * 60000), { description: texto });
+    ev.removeAllReminders(); ev.addPopupReminder(5);
+    props.setProperty('EVENTO', ev.getId());
+  }
+  if (o.correo) MailApp.sendEmail(Session.getEffectiveUser().getEmail(), titulo, texto);
+  return true;
+}
+
+/** Lotes con fecha que aún quedan. Supone que se usa primero lo que vence antes. */
+function lotes_(p, queda) {
+  return String(p.caducidades || '').split(';').map(function (x) { const y = x.trim().split('='); return { c: y[0], q: Number(y[1]) || 0 }; })
+    .filter(function (l) { return /^\d{4}-\d\d-\d\d$/.test(l.c) && l.q > 0; })
+    .sort(function (a, b) { return a.c < b.c ? 1 : -1; })
+    .map(function (l) { const q = Math.min(l.q, queda); queda -= q; return { c: l.c, q: q }; })
+    .filter(function (l) { return l.q > 0.001; }).reverse();
+}
+
+/** Próxima vez que cae ese día del mes; si el mes es más corto, el último. */
+function proximoDia_(hoy, d) { const a = hoy.split('-').map(Number); for (let i = 0; i < 2; i++) { const u = new Date(Date.UTC(a[0], a[1] + i, 0)).getUTCDate(), f = new Date(Date.UTC(a[0], a[1] - 1 + i, Math.min(d, u))).toISOString().slice(0, 10); if (f >= hoy) return f; } return hoy; }
+/** Próxima fecha de un mantenimiento. */
+function proxima_(x) { if (!x.ultima) return ''; const a = x.ultima.split('-').map(Number), m = a[1] - 1 + (x.meses || 12), u = new Date(Date.UTC(a[0], m + 1, 0)).getUTCDate(); return new Date(Date.UTC(a[0], m, Math.min(a[2], u))).toISOString().slice(0, 10); }
+
+function avisoDiario() {
+  const o = JSON.parse(PropertiesService.getScriptProperties().getProperty('AVISOS') || '{"correo":true,"hora":8}');
+  const hoy = Utilities.formatDate(new Date(), ZONA, 'yyyy-MM-dd'), mes = hoy.slice(0, 7), dia = Number(hoy.slice(8));
+  const dif = function (a, b) { return Math.round((Date.parse(a) - Date.parse(b)) / 864e5); };
+  const nomE = {}, fin = {}; leer_('Espacios').forEach(function (e) { nomE[e.id] = e.nombre; fin[e.id] = e.estado === 'terminado'; });
+  const de = function (x) { return x.espacio && x.espacio !== 'casa' ? ' (' + (nomE[x.espacio] || 'proyecto') + ')' : ''; };
+  const activo = function (x) { return !fin[x.espacio || 'casa']; };
+  const todo = [], nuevos = [];
+  const pon = function (t, esNuevo) { todo.push('• ' + t); if (esNuevo) nuevos.push(t); };
+  leer_('Inventario').filter(activo).forEach(function (p) {
+    p.nombre += de(p);
+    const d = p.actualizado ? Math.max(0, dif(hoy, p.actualizado)) : 0, queda = Math.max(0, p.stock - p.usoDia * d);
+    lotes_(p, queda).forEach(function (l) {
+      const f = dif(l.c, hoy);
+      if (f <= 5) pon(p.nombre + (f < 0 ? ' ya caducó' : f === 0 ? ' caduca hoy' : ' caduca en ' + f + (f === 1 ? ' día' : ' días')), [5, 3, 1, 0, -1].indexOf(f) >= 0);
+    });
+    if (p.usoDia > 0) {
+      const n = Math.floor(queda / p.usoDia + 1e-9), ayer = d ? Math.floor((p.stock - p.usoDia * (d - 1)) / p.usoDia + 1e-9) : 99;
+      if (n <= 3) pon(p.nombre + (n <= 0 ? ': según tu uso, se acabó' : ': alcanza para ' + n + (n === 1 ? ' día' : ' días')), n !== ayer && ayer > 0 && [3, 1, 0].indexOf(n) >= 0);
+    }
+  });
+  const pagados = leer_('Movimientos').filter(function (m) { return m.fijoId && m.fecha.slice(0, 7) === mes; }).map(function (m) { return m.espacio && m.espacio !== 'casa' ? m.espacio + '|' + m.fijoId : m.fijoId; });
+  leer_('Fijos').filter(activo).forEach(function (f) {
+    f.nombre += de(f);
+    const n = f.dia - dia;
+    if (f.activo && pagados.indexOf(f.id) < 0 && n <= 3) pon('Pago de ' + f.nombre + ': $' + f.monto.toFixed(2) + (n < 0 ? ', venció el día ' + f.dia : n === 0 ? ', hoy' : ', día ' + f.dia), [3, 1, 0, -1].indexOf(n) >= 0);
+  });
+  const vence = function (n) { return n < 0 ? ' venció hace ' + (-n) + ' día(s)' : n === 0 ? ' vence hoy' : ' vence en ' + n + (n === 1 ? ' día' : ' días'); };
+  leer_('Documentos').filter(activo).forEach(function (x) { if (!x.vence) return; const n = dif(x.vence, hoy); if (n <= 30) pon(x.nombre + de(x) + vence(n) + (x.costo ? ' (renovarlo cuesta $' + x.costo.toFixed(2) + ')' : ''), [30, 15, 7, 3, 1, 0, -1].indexOf(n) >= 0); });
+  // documentos que se apartan mes a mes: recuerda al cierre si aún no se apartó
+  if (dia >= 28) {
+    const ap = {}; leer_('Movimientos').forEach(function (m) { if (m.tipo === 'traslado' && /^g:[dgm]:/.test(m.ref || '') && m.fecha.slice(0, 7) === mes) ap[(m.espacio || 'casa') + '|' + m.ref] = 1; });
+    [['Documentos', 'g:d:', 'vence', 'costo'], ['Grandes', 'g:g:', 'fecha', 'monto'], ['Mantenimiento', 'g:m:', '', 'costo']].forEach(function (q) {
+      leer_(q[0]).filter(activo).forEach(function (x) { const f = q[2] ? x[q[2]] : proxima_(x); if (x.modo === 'mes' && x.estado !== 'pagado' && x[q[3]] > 0 && f && f.slice(0, 7) > mes && !ap[(x.espacio || 'casa') + '|' + q[1] + String(x.id).split('|').pop()]) pon('Falta apartar lo de este mes para ' + x.nombre + de(x), dia === 28); });
+    });
+  }
+  leer_('Grandes').filter(activo).forEach(function (x) { if (x.estado === 'pagado' || !x.fecha) return; const n = dif(x.fecha, hoy); if (n <= 7) pon(x.nombre + de(x) + ': $' + x.monto.toFixed(2) + (n < 0 ? ', era hace ' + (-n) + ' día(s)' : n === 0 ? ', hoy' : ', en ' + n + ' día(s)'), [7, 3, 1, 0, -1].indexOf(n) >= 0); });
+  leer_('Mantenimiento').filter(activo).forEach(function (x) {
+    if (!x.ultima) return; const n = dif(proxima_(x), hoy);
+    if (n <= 7) pon(x.nombre + de(x) + (n < 0 ? ': tocaba hace ' + (-n) + ' día(s)' : n === 0 ? ': toca hoy' : ': toca en ' + n + ' día(s)'), [7, 1, 0, -7].indexOf(n) >= 0);
+  });
+  // cada límite avisa una vez al 80% y otra al pasarse
+  const lim = leer_('Categorias').filter(function (c) { return c.limite > 0; }).filter(activo);
+  if (lim.length) {
+    const g = {}, pr = PropertiesService.getScriptProperties(); let ya = JSON.parse(pr.getProperty('LIMITES') || '{}'); if (ya.mes !== mes) ya = { mes: mes };
+    const cl = function (x, k) { return (x.espacio || 'casa') + '|' + String(k).split('|').pop(); };
+    leer_('Movimientos').forEach(function (m) { if (m.tipo === 'gasto' && m.fecha.slice(0, 7) === mes) { const k = cl(m, m.categoria); g[k] = (g[k] || 0) + m.monto; } });
+    lim.forEach(function (c) { const k = cl(c, c.id), p = (g[k] || 0) / c.limite, nv = p >= 1 ? 2 : p >= 0.8 ? 1 : 0; if (!nv) return; pon(c.nombre + de(c) + (nv === 2 ? ': te pasaste del límite, $' : ': vas por el ' + Math.round(p * 100) + '% del límite, $') + g[k].toFixed(2) + ' de $' + c.limite.toFixed(2), nv > (ya[k] || 0)); ya[k] = Math.max(nv, ya[k] || 0); });
+    pr.setProperty('LIMITES', JSON.stringify(ya));
+  }
+  leer_('Equipos').filter(activo).forEach(function (x) { if (!x.garantia) return; const n = dif(x.garantia, hoy); if (n >= 0 && n <= 30) pon('La garantía de ' + x.nombre + vence(n), [30, 7, 1].indexOf(n) >= 0); });
+  const abonos = {}, sal = {};
+  const llave = function (x, k) { return (x.espacio || 'casa') + '|' + k; };
+  leer_('Cuentas').forEach(function (c) { if (c.tipo === 'deuda') sal[llave(c, String(c.id).split('|').pop())] = c.saldoInicial; });
+  leer_('Movimientos').forEach(function (m) {
+    if (String(m.ref || '').slice(0, 2) === 'd:' && m.fecha.slice(0, 7) === mes) abonos[llave(m, m.ref.slice(2))] = 1;
+    if (m.tipo === 'traslado') { const a = llave(m, m.cuenta), b = llave(m, m.destino); if (a in sal) sal[a] -= m.monto; if (b in sal) sal[b] += m.monto; }
+  });
+  leer_('Deudas').filter(activo).forEach(function (x) {
+    const k = String(x.id).split('|').pop(), n = x.dia - dia;
+    if (x.estado === 'pagada' || !x.cuota || abonos[llave(x, k)] || Math.abs(sal[llave(x, 'dd' + k)] || 0) < 0.01 || n > 3) return;
+    pon((x.tipo === 'debo' ? 'Cuota de ' : 'Te debe pagar ') + x.nombre + de(x) + ': $' + x.cuota.toFixed(2) + (n < 0 ? ', era el día ' + x.dia : n === 0 ? ', hoy' : ', día ' + x.dia), [3, 1, 0, -1].indexOf(n) >= 0);
+  });
+  // corte y pago de las tarjetas: avisa con tiempo para juntar los aportes
+  leer_('Cuentas').filter(activo).forEach(function (c) {
+    if (c.tipo !== 'tarjeta' || /^fam/.test(c.id)) return;
+    [['corte', ' corta '], ['pago', ' se paga ']].forEach(function (q) { const d = Number(c[q[0]]); if (!d) return; const f = proximoDia_(hoy, d), n = dif(f, hoy); if (n <= 5) pon(c.nombre + de(c) + q[1] + (n === 0 ? 'hoy' : 'en ' + n + (n === 1 ? ' día' : ' días')) + (q[0] === 'corte' ? '. Pide los aportes que falten' : ''), [5, 2, 0].indexOf(n) >= 0); });
+  });
+  if (dia === 1) { const a = mes.split('-').map(Number), ant = new Date(Date.UTC(a[0], a[1] - 2, 15)).toISOString().slice(0, 7); cierre_(ant).forEach(function (t, i) { pon((i ? '' : 'Cierre de mes. ') + t, i === 0); }); }
+  if (dia === 1 || dia === 15) leer_('Cuentas').forEach(function (c) {
+    if (!/^fam/.test(c.id) || c.tipo !== 'tarjeta') return; let s = c.saldoInicial;
+    leer_('Movimientos').forEach(function (m) { if (m.tipo === 'gasto' && m.cuenta === c.id) s -= m.monto; if (m.tipo === 'traslado') s += (m.destino === c.id ? m.monto : 0) - (m.cuenta === c.id ? m.monto : 0); });
+    if (s < -0.004) pon('Te falta pagar $' + (-s).toFixed(2) + ' de lo que te cobraron (' + c.nombre + ')', true);
+  });
+  const dp = leer_('Movimientos').filter(function (m) { return m.tipo === 'avisopago'; }).length;
+  if (dp) pon(dp + (dp === 1 ? ' pago por confirmar' : ' pagos por confirmar'), true);
+  leer_('Espacios').forEach(function (e) { if (!e.entrega || e.estado === 'terminado') return; const n = dif(e.entrega, hoy); if (n >= 0 && n <= 7) pon('Entrega de ' + e.nombre + (n === 0 ? ': hoy' : ' en ' + n + (n === 1 ? ' día' : ' días')), [7, 3, 1, 0].indexOf(n) >= 0); });
+  const pc = leer_('Corregir').length;
+  if (pc) pon(pc + (pc === 1 ? ' dato por corregir' : ' datos por corregir'), Utilities.formatDate(new Date(), ZONA, 'u') === '1');
+  if (nuevos.length) notificar_(nuevos.length === 1 ? nuevos[0] : nuevos[0] + ' y ' + (nuevos.length - 1) + ' aviso(s) más', todo.join('\n'), o, Number(o.hora));
+}
