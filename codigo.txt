@@ -1,13 +1,13 @@
 /** MIS CUENTAS — servidor (Google Apps Script). La hoja de cálculo es la base de datos. */
-const ZONA = 'America/Panama', VERSION = 6;
+const ZONA = 'America/Panama', VERSION = 8;
 const TABLAS = {
   Espacios: ['id','nombre','tipo','color','cliente','acordado','presupuesto','entrega','estado','orden','ocultas','hogar','hogarPct','hogarDesde'],
   Movimientos: ['id','fecha','tipo','monto','cuenta','destino','categoria','detalle','extra','fijoId','proyecto','cufe','espacio','ref','persona','autor'],
   Personas: ['id','nombre','rol','inicial','orden','espacio','aporte'],
-  Cuentas: ['id','nombre','tipo','saldoInicial','orden','espacio','corte','pago'],
+  Cuentas: ['id','nombre','tipo','saldoInicial','orden','espacio','corte','pago','dueno','enlace'],
   Categorias: ['id','nombre','icono','color','pct','pctExtra','orden','espacio','limite'],
   Fijos: ['id','nombre','monto','dia','categoria','activo','espacio'],
-  Productos: ['id','movId','fecha','codigo','nombre','grupo','cantidad','total','tienda','cufe','num','falla','espacio'],
+  Productos: ['id','movId','fecha','codigo','nombre','grupo','cantidad','total','tienda','cufe','num','falla','espacio','para'],
   Inventario: ['id','nombre','grupo','stock','unidad','usoDia','actualizado','precio','caducidades','espacio'],
   Auto: ['id','fecha','pieza','detalle','cantidad','km','costo','lleno','dot','movId','precio','estacion','ubicacion','llenado','horas','espacio'],
   Piezas: ['id','meses','km','espacio'],
@@ -46,9 +46,15 @@ function doPost(e) {
     const a = q.a || [];
     // una persona invitada solo llega a su espacio, y solo a estas tres funciones
     const F = inv ? { leerTodo: function () { return leerInvitado_(inv); }, guardar: function (o) { return guardarInvitado_(inv, o); }, consultarFactura: consultarFactura }
-      : { leerTodo: leerTodo, guardar: guardar, consultarFactura: consultarFactura, activarAvisos: activarAvisos, probarAviso: probarAviso, verAccesos: verAccesos, darAcceso: darAcceso, quitarAcceso: quitarAcceso, copiaAhora: copiaAhora, empezarDeCero: empezarDeCero };
-    if (!Object.prototype.hasOwnProperty.call(F, q.f)) throw falla_('ERROR', 'Función desconocida.');
-    r = { r: F[q.f].apply(null, a) };
+      : null; if (inv && inv.admin) { // administra este espacio: da y quita acceso ahí, y solo ahí; no nombra a otros administradores
+      F.verAccesos = function () { return verAccesos().filter(function (x) { return x.esp === inv.esp; }); };
+      F.darAcceso = function (o) { return darAcceso(Object.assign({}, o, { esp: inv.esp, admin: false })); };
+      F.quitarAcceso = function (id) { const x = accesos_().filter(function (y) { return y.id === id; })[0]; if (!x || x.esp !== inv.esp || x.admin) throw falla_('PERMISO', 'Ese acceso lo quita el dueño.'); quitarAcceso(id); return F.verAccesos(); };
+    }
+    if (inv && inv.elige) { F.soyYo = function (o) { return soyYo_(inv, o); }; if (inv.solo) F.guardar = function () { throw falla_('ERROR', 'Primero di quién eres.'); }; }
+    const G = F || { leerTodo: leerTodo, guardar: guardar, consultarFactura: consultarFactura, activarAvisos: activarAvisos, probarAviso: probarAviso, verAccesos: verAccesos, darAcceso: darAcceso, quitarAcceso: quitarAcceso, copiaAhora: copiaAhora, empezarDeCero: empezarDeCero };
+    if (!Object.prototype.hasOwnProperty.call(G, q.f)) throw falla_('ERROR', 'Función desconocida.');
+    r = { r: G[q.f].apply(null, a) };
   } catch (x) { r = { error: x.message || String(x), codigo: x.codigo || 'ERROR' }; }
   return ContentService.createTextOutput(JSON.stringify(r)).setMimeType(ContentService.MimeType.JSON);
 }
@@ -56,16 +62,34 @@ function doPost(e) {
 const DEL_SUPER = ['Facturas', 'Productos', 'Inventario', 'Precios', 'Iguales', 'Lista', 'Perdidas', 'Corregir', 'Movimientos'];
 function accesos_() { try { return JSON.parse(PropertiesService.getScriptProperties().getProperty('ACCESOS') || '[]'); } catch (e) { return []; } }
 function guardaAccesos_(l) { PropertiesService.getScriptProperties().setProperty('ACCESOS', JSON.stringify(l)); }
-function verAccesos() { return accesos_().map(function (x) { return { id: x.id, nombre: x.nombre, esp: x.esp, solo: x.solo, editar: x.editar, creado: x.creado, persona: x.persona || '' }; }); }
+function verAccesos() { return accesos_().map(function (x) { return { id: x.id, nombre: x.nombre, esp: x.esp, solo: x.solo, editar: x.editar, creado: x.creado, persona: x.persona || '', admin: !!x.admin, elige: !!x.elige }; }); }
 function darAcceso(o) {
   const l = accesos_(); if (l.length >= 20) throw falla_('ERROR', 'Ya hay 20 personas con acceso. Quita alguna primero.');
   if (!leer_('Espacios').some(function (e) { return e.id === o.esp; })) throw falla_('ERROR', 'Ese espacio no existe.');
   const solo = o.solo === 'hogar' ? 'hogar' : o.solo ? 'super' : '';
   const per = o.persona ? leer_('Personas').filter(function (p) { return delEsp_(p) === String(o.esp) && String(p.id).split('|').pop() === String(o.persona) && p.rol !== 'yo'; })[0] : null;
   if (o.persona && !per) throw falla_('ERROR', 'Esa persona no está en el espacio.');
-  if (solo === 'hogar' && !per) throw falla_('ERROR', 'Falta decir quién es en la familia.');
-  const x = { id: Utilities.getUuid().slice(0, 8), clave: 'i' + (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''), nombre: String(o.nombre || 'Invitado').slice(0, 30), esp: String(o.esp), solo: solo, persona: per ? String(o.persona) : '', editar: !!o.editar, creado: Utilities.formatDate(new Date(), ZONA, 'yyyy-MM-dd') };
+  const elige = !per && !!o.elige && solo !== 'super'; if (solo === 'hogar' && !per && !elige) throw falla_('ERROR', 'Falta decir quién es en la familia.');
+  const x = { id: Utilities.getUuid().slice(0, 8), clave: 'i' + (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''), nombre: String(o.nombre || 'Invitado').slice(0, 30), esp: String(o.esp), solo: solo, persona: per ? String(o.persona) : '', editar: !!o.editar, admin: !!o.admin && !solo && !!o.editar, elige: elige, creado: Utilities.formatDate(new Date(), ZONA, 'yyyy-MM-dd') };
   l.push(x); guardaAccesos_(l); return x;
+}
+/* al entrar por primera vez, la persona dice quién es; una sola vez y sin tomar el lugar de otra */
+function libres_(inv) { const ya = {}; accesos_().forEach(function (x) { if (x.esp === inv.esp && x.persona) ya[x.persona] = 1; });
+  return leer_('Personas').filter(function (p) { return delEsp_(p) === inv.esp && p.rol === 'aparte' && !ya[String(p.id).split('|').pop()]; }).map(function (p) { return { id: String(p.id).split('|').pop(), nombre: p.nombre }; }); }
+function soyYo_(inv, o) {
+  const candado = LockService.getScriptLock(); candado.waitLock(20000);
+  try {
+    const l = accesos_(), x = l.filter(function (y) { return y.id === inv.id; })[0]; if (!x || !x.elige) throw falla_('PERMISO', 'Ya habías dicho quién eres. Si te equivocaste, pide otra invitación.');
+    const n = String((o && o.nombre) || '').trim().slice(0, 30), L = libres_(inv); let p = o && o.persona ? L.filter(function (y) { return y.id === String(o.persona); })[0] : null;
+    if (o && o.persona && !p) throw falla_('ERROR', 'Esa persona ya entró con otro enlace. Elige otra o pregunta en la casa.');
+    if (!p && n) {
+      if (leer_('Personas').some(function (y) { return delEsp_(y) === inv.esp && String(y.nombre).trim().toLowerCase() === n.toLowerCase(); })) throw falla_('ERROR', 'Ya hay alguien con ese nombre. Elígelo en la lista o escribe otro.');
+      p = { id: 'p' + Utilities.getUuid().slice(0, 8), nombre: n };
+      candado.releaseLock(); guardar([{ t: 'Personas', d: { id: (inv.esp === 'casa' ? '' : inv.esp + '|') + p.id, nombre: n, rol: 'aparte', inicial: 0, orden: 50, espacio: inv.esp, aporte: 0 } }]); candado.waitLock(20000);
+    }
+    if (!p) { if (inv.solo) throw falla_('ERROR', 'Di quién eres.'); x.elige = false; guardaAccesos_(l); return true; }
+    x.persona = p.id; x.nombre = p.nombre; x.elige = false; guardaAccesos_(l); return true;
+  } finally { candado.releaseLock(); }
 }
 function quitarAcceso(id) { guardaAccesos_(accesos_().filter(function (x) { return x.id !== id; })); return verAccesos(); }
 
@@ -80,33 +104,51 @@ function saldoPersona_(esp, persona) {
     if (m.tipo === 'traslado') { total += (de[m.destino] ? m.monto : 0) - (de[m.cuenta] ? m.monto : 0); return; }
     const s = ['gasto', 'aparte', 'retiro'].indexOf(m.tipo) >= 0 ? -m.monto : m.tipo === 'ingreso' || m.tipo === 'abono' ? m.monto : 0;
     if (de[m.cuenta]) total += s;
-    if (m.persona in P && (m.tipo === 'abono' || m.tipo === 'retiro' || (m.tipo === 'aparte' && tar[m.cuenta]))) P[m.persona] += s;
+    if (m.persona in P && (m.tipo === 'abono' || m.tipo === 'retiro' || (m.tipo === 'aparte' && de[m.cuenta]))) P[m.persona] += s;
   });
   const r = casa.indexOf(persona) >= 0 ? total - Object.keys(P).reduce(function (t, k) { return t + P[k]; }, 0) : P[persona] || 0;
   return Math.round(r * 100) / 100;
 }
 /* qué movimientos del espacio puede ver cada invitado */
-function veMov_(inv, m, soyCasa) {
+/* cuentas de la casa que son de esa persona: tarjeta que presta o donde recibe dinero */
+function cuentasDe_(esp, persona) { const r = {}; if (persona) leer_('Cuentas').forEach(function (c) { if (delEsp_(c) === esp && c.dueno === persona) r[String(c.id).split('|').pop()] = c; }); return r; }
+function saldoCuenta_(esp, c) {
+  const k = String(c.id).split('|').pop(); let t = c.saldoInicial;
+  leer_('Movimientos').forEach(function (m) { if (delEsp_(m) !== esp) return;
+    if (m.tipo === 'traslado') { if (m.destino === k) t += m.monto; if (m.cuenta === k) t -= m.monto; return; }
+    if (m.cuenta === k) t += ['gasto', 'aparte', 'retiro'].indexOf(m.tipo) >= 0 ? -m.monto : m.tipo === 'ingreso' || m.tipo === 'abono' ? m.monto : 0; });
+  return Math.round(t * 100) / 100;
+}
+function veMov_(inv, m, soyCasa, mias) {
   if (!inv.solo) return true;
   const hogar = inv.solo === 'hogar';
   if (m.autor && m.autor === inv.id + ':' + inv.nombre) return true;
+  if (mias && (mias[m.cuenta] || (m.destino && mias[m.destino]))) return true; // pasa por una cuenta suya
   if (m.tipo === 'gasto') return hogar || esSuper_(m);
   if (m.tipo === 'ingreso') return hogar; // los aportes a la casa los ven todos
   if (m.tipo === 'aparte' && m.extra === true && hogar) return true; // gasto del hogar a cargo de alguien
   return ['aparte', 'abono', 'avisopago', 'retiro'].indexOf(m.tipo) >= 0 && !!inv.persona && (m.persona === inv.persona || (m.tipo === 'avisopago' && m.destino === inv.persona));
 }
 function leerInvitado_(inv) {
-  const r = { _v: VERSION, _acceso: { nombre: inv.nombre, esp: inv.esp, solo: inv.solo, editar: inv.editar, persona: inv.persona || '', creado: inv.creado } };
+  if (inv.elige && inv.solo) { // todavía no dice quién es: solo ve los nombres que puede elegir
+    const z = { _v: VERSION, _acceso: { nombre: '', esp: inv.esp, solo: inv.solo, editar: inv.editar, persona: '', creado: inv.creado, admin: false, elige: libres_(inv) } };
+    Object.keys(TABLAS).forEach(function (t) { z[t] = []; }); z.Espacios = leer_('Espacios').filter(function (e) { return e.id === inv.esp; }).map(function (e) { return { id: e.id, nombre: e.nombre, tipo: e.tipo, color: e.color, estado: e.estado, orden: e.orden, presupuesto: 0, acordado: 0, cliente: '', entrega: '', ocultas: e.ocultas, hogar: '', hogarPct: 0, hogarDesde: '' }; });
+    return z;
+  }
+  const r = { _v: VERSION, _acceso: { nombre: inv.nombre, esp: inv.esp, solo: inv.solo, editar: inv.editar, persona: inv.persona || '', creado: inv.creado, admin: !!inv.admin, elige: inv.elige ? libres_(inv) : null } };
   if (inv.persona) r._acceso.saldo = saldoPersona_(inv.esp, inv.persona);
   const corto = function (x) { return String(x).split('|').pop(); }, hogar = inv.solo === 'hogar', PE = leer_('Personas').filter(function (p) { return delEsp_(p) === inv.esp; }), soyCasa = PE.some(function (p) { return p.rol === 'casa' && corto(p.id) === inv.persona; });
+  const mias = hogar ? cuentasDe_(inv.esp, inv.persona) : {}, llaves = Object.keys(mias);
+  if (llaves.length) { r._acceso.cuentas = {}; llaves.forEach(function (k) { r._acceso.cuentas[k] = saldoCuenta_(inv.esp, mias[k]); });
+    if (llaves.some(function (k) { return mias[k].tipo === 'tarjeta'; })) { r._acceso.saldos = {}; PE.forEach(function (p) { r._acceso.saldos[corto(p.id)] = saldoPersona_(inv.esp, corto(p.id)); }); } }
   if (hogar) PE.forEach(function (p) { if (p.rol === 'casa') r._acceso.casa = saldoPersona_(inv.esp, corto(p.id)); });
   Object.keys(TABLAS).forEach(function (t) {
     if (t === 'Espacios') { r[t] = leer_(t).filter(function (e) { return e.id === inv.esp; }); if (inv.solo) r[t].forEach(function (e) { if (!hogar) e.presupuesto = 0; e.acordado = 0; e.cliente = ''; }); r[t].forEach(function (e) { e.hogar = ''; e.hogarPct = 0; }); return; }
     if (t === 'Tiendas') { r[t] = leer_(t).filter(function (x) { return delEsp_(x) === 'casa'; }); return; }
     let l = t === 'Personas' ? PE : leer_(t).filter(function (x) { return delEsp_(x) === inv.esp; });
     if (inv.solo) {
-      if (t === 'Movimientos') l = l.filter(function (m) { return veMov_(inv, m, soyCasa); });
-      else if (t === 'Cuentas') l = l.map(function (c) { return { id: c.id, nombre: c.nombre, tipo: c.tipo, saldoInicial: 0, orden: c.orden, espacio: c.espacio, corte: c.corte, pago: c.pago }; });
+      if (t === 'Movimientos') l = l.filter(function (m) { return veMov_(inv, m, soyCasa, hogar ? mias : null); });
+      else if (t === 'Cuentas') l = l.map(function (c) { return { id: c.id, nombre: c.nombre, tipo: c.tipo, saldoInicial: 0, orden: c.orden, espacio: c.espacio, corte: c.corte, pago: c.pago, dueno: c.dueno, enlace: c.dueno && c.dueno === inv.persona ? c.enlace : '' }; });
       else if (t === 'Personas') l = l.filter(function (p) { return hogar || p.rol === 'casa' || corto(p.id) === inv.persona; }).map(function (p) { if (corto(p.id) !== inv.persona) p.inicial = 0; return p; });
       else if (t === 'Categorias') { if (!hogar) l = l.map(function (c) { c.pct = 0; c.pctExtra = 0; c.limite = 0; return c; }); }
       else if (t === 'Ajustes') l = l.filter(function (x) { return ['canastaNo', 'corte', 'kml', 'litro'].concat(hogar ? ['planSuper', 'conceptos'] : []).indexOf(corto(x.id)) >= 0; });
@@ -125,10 +167,16 @@ function guardarInvitado_(inv, ops) {
   if (!inv.editar) no('Tu acceso es solo para ver.');
   if (!Array.isArray(ops) || ops.length > 2000) no();
   const pre = inv.esp === 'casa' ? '' : inv.esp + '|', cache = {}, ya = function (t) { if (!cache[t]) { cache[t] = {}; leer_(t).forEach(function (x) { cache[t][x.id] = x; }); } return cache[t]; };
-  const firma = inv.id + ':' + inv.nombre, borra = {}, nuevos = {};
+  const firma = inv.id + ':' + inv.nombre, borra = {}, nuevos = {}; let cs_ = null; const misC = function () { return cs_ || (cs_ = inv.solo === 'hogar' ? cuentasDe_(inv.esp, inv.persona) : {}); };
   ops.forEach(function (o) {
-    if (!o || !TABLAS[o.t] || !Object.prototype.hasOwnProperty.call(TABLAS, o.t) || o.t === 'Espacios') no();
+    if (!o || !TABLAS[o.t] || !Object.prototype.hasOwnProperty.call(TABLAS, o.t) || (o.t === 'Espacios' && !inv.admin)) no();
     const id = String(o.borrar || (o.d && o.d.id) || ''), v = ya(o.t)[id]; if (!id) no();
+    if (o.t === 'Espacios') { if (o.borrar || id !== inv.esp || !v) no(); const n = o.d; o.d = Object.assign({}, v, { nombre: String(n.nombre || v.nombre).slice(0, 40), color: n.color || v.color, presupuesto: Math.max(0, Number(n.presupuesto) || 0) }); return; }
+    if (o.t === 'Cuentas' && inv.solo === 'hogar' && inv.persona) { // comparte una cuenta suya; nunca toca las de otros
+      if (id.indexOf(pre) !== 0 || (v && (delEsp_(v) !== inv.esp || v.dueno !== inv.persona))) no();
+      if (o.borrar) { if (Object.keys(ya('Movimientos')).some(function (i) { const m = ya('Movimientos')[i], k = id.split('|').pop(); return delEsp_(m) === inv.esp && (m.cuenta === k || m.destino === k); })) no('Esa cuenta ya tiene movimientos.'); return; }
+      if (delEsp_(o.d) !== inv.esp || o.d.dueno !== inv.persona || ['tarjeta', 'efectivo'].indexOf(o.d.tipo) < 0 || (v && v.tipo !== o.d.tipo)) no(); o.d.saldoInicial = v ? v.saldoInicial : 0; return;
+    }
     if (o.t === 'Tiendas') { if (o.borrar || delEsp_(o.d) !== 'casa' || (v && delEsp_(v) !== 'casa')) no(); return; }
     if (o.t === 'Vistas') { // cada quien publica solo lo suyo
       if (inv.solo === 'super' || !inv.persona || id.indexOf(pre + inv.persona + ':') !== 0 || (v && (delEsp_(v) !== inv.esp || v.dueno !== inv.persona)) || (o.d && (delEsp_(o.d) !== inv.esp || o.d.dueno !== inv.persona))) no(); return;
@@ -140,7 +188,14 @@ function guardarInvitado_(inv, ops) {
     if (o.t !== 'Movimientos') return;
     if (o.d) o.d.autor = v ? v.autor : firma;
     if (!inv.solo) return;
-    const mio = v && v.autor === firma, m = o.d;
+    const mio = v && v.autor === firma, m = o.d, cs = misC();
+    // el dueño de la cuenta donde llega el dinero confirma que llegó, o que no
+    if (v && v.tipo === 'avisopago' && !v.destino && cs[v.cuenta]) { if (o.borrar) return; if (['abono', 'ingreso'].indexOf(m.tipo) < 0 || m.monto !== v.monto || m.persona !== v.persona || m.cuenta !== v.cuenta) no(); return; }
+    if (m && cs[m.cuenta] && (!v || mio) && m.monto > 0 && !/^(dv|rt|ap):/.test(m.ref || '')) {
+      if (['abono', 'ingreso'].indexOf(m.tipo) >= 0 && ya('Personas')[pre + m.persona]) return; // recibió dinero de alguien
+      if (m.tipo === 'traslado' && cs[m.destino]) return; // con lo que recibió pagó su tarjeta
+    }
+    if (m && m.tipo === 'abono' && m.persona === inv.persona && cs[m.cuenta] && (!v || mio) && m.monto > 0) return;
     // cambia lo que anotó, o las compras de súper de la casa; nunca lo que le cobraron
     const paraMi = v && v.tipo === 'avisopago' && !!inv.persona && v.destino === inv.persona && !!o.borrar;
     if (v && !mio && !paraMi && !(v.tipo === 'gasto' && esSuper_(v))) no();
